@@ -1,41 +1,33 @@
 """
-Python port of Extract_CSI.m: Nexmon CSI pcap -> complex CSI matrix.
+Python port of Extract_CSI.m: Nexmon CSI pcap -> complex CSI matrix, run over the whole
+CSI-BFI-HAR-Dataset layout.
 
-Follows the MATLAB reader (Extract_CSI.m + readpcap.m) and the Nexmon MEX
-function unpack_float.c, but runs in batch without MATLAB and writes
-<stem>_csi.npz directly, with the same keys as convert_mat_to_npz.py
-(preprocess_csi.py reads either).
+Input layout (only the CSI/ folders are read, BFI/ is ignored):
+    <root>/Dataset-1/HAR-1/CSI/**/*.pcap ... <root>/Dataset-2/HAR-12/CSI/**/*.pcap
 
-What is ported
+Output layout (mirrors the input, one <stem>_csi.npz per pcap):
+    <out>/Dataset-1/HAR-1/CSI/**/<stem>_csi.npz
+    <out>/Dataset-1/HAR-1/CSI/manifest.csv      (one per CSI folder)
+    <out>/manifest.csv                          (all files)
+
+The decoding is unchanged from the single-folder version (see notes below).
+
+Decoding notes
   * pcap records are read whole. Frames whose length is not 60 + 4*NFFT bytes
     (1084 for 80 MHz) are skipped, like the orig_len check in Extract_CSI.m.
-  * header word = frame bytes 52..55 (MATLAB payload(14)), little-endian:
-        seq_num  = low 16 bits        core_num = top byte
-  * CSI = 4*NFFT bytes from byte 60 (MATLAB payload(16:...)), little-endian words.
+  * header word = frame bytes 52..55, little-endian: seq_num = low 16 bits,
+    core_num = top byte, css = raw 16-bit core/spatial-stream field.
   * bcm4339 / bcm43455c0: interleaved int16 real/imag.
-  * bcm4358 / bcm4366c0: each 32-bit word packs a sign + mantissa for I and Q and a
-    shared signed exponent. By default (decode_float) these are decoded exactly:
-        value = +-mantissa * 2^exponent.
-    The original C code (unpack_float, available with --matlab-compat) instead
-    shifts the mantissas left by exponent + 10 + e_p bits in 32-bit integers
-    (e_p = 16 for the 4358, 32 for the 4366c0). On real captures a large share of
-    values needs a shift of 32 or more bits, which is undefined in C, so that
-    output depends on the compiler. Wherever the C result is well defined and does
-    not overflow int32, decode_float(...) * 2^(10 + e_p) equals it exactly; the
-    scale is a constant, so per-subcarrier normalisation removes it.
-  * subcarriers kept: 20 MHz -> 56, 80 MHz -> 242 (null/pilot bins dropped).
+  * bcm4358 / bcm4366c0: block floating point, decoded exactly by default
+    (value = +-mantissa * 2^exponent); --matlab-compat reproduces the C unpack_float.
+  * subcarriers kept: 20 MHz -> 56, 80 MHz -> 242.
 
-Added on top of the MATLAB script
-  * css: the raw 16-bit core/spatial-stream field (frame bytes 54..55). The
-    MATLAB core_num is only the high byte of it. Per the Nexmon README the low
-    three bits give the core and the next three the spatial stream, so the
-    number of distinct css values in a file tells you how many streams are mixed.
-  * labels parsed from the file name (X_D_YY_ZZ, e.g. D_1_M1_P2) and a
-    manifest.csv.
+File names X_D_YY_ZZ (e.g. D_1_M1_P2) give the labels. Names that do not match
+(e.g. multi-subject recordings in Dataset-2) are still converted: the label keys are
+saved empty / -1 and the manifest gets a warning, instead of the file failing.
 
-Keys saved: csi (N, n_sub) complex, ts (capture time in seconds from the first
-kept frame, from the pcap record headers), seq_num, core_num, css, activity,
-activity_id, day, device, subject.
+Keys saved: csi (N, n_sub) complex, ts, seq_num, core_num, css, activity,
+activity_id, day, device, subject, plus dataset and har (folder names).
 """
 import argparse
 import csv
@@ -47,11 +39,11 @@ from pathlib import Path
 
 import numpy as np
 
-HEADER_WORDS = 15          # words before the CSI: Eth+IP+UDP (42 B) + Nexmon header (18 B) = 60 B
-HDR_WORD_IDX = 13          # MATLAB payload(14) -> 0-based word 13 -> bytes 52..55
-MAX_PACKETS = 1_000_000    # same cap as Extract_CSI.m
-CHUNK = 20_000             # frames decoded at a time (bounds memory)
-CHIP_FORMATS = {"4358": (9, 5), "4366c0": (12, 6)}   # (nman, nexp) for unpack_float(0 | 1, ...)
+HEADER_WORDS = 15
+HDR_WORD_IDX = 13
+MAX_PACKETS = 1_000_000
+CHUNK = 20_000
+CHIP_FORMATS = {"4358": (9, 5), "4366c0": (12, 6)}
 INT16_CHIPS = {"4339", "43455c0"}
 
 EXPECTED_SUBCARRIERS = 242
@@ -65,11 +57,11 @@ ACTIVITIES = {
     "P": "phone call", "Q": "side bends", "R": "check wrist (watch)",
     "S": "washing hands", "T": "browsing laptop",
 }
-NAME_RE = re.compile(r"^([A-T])_(\d+)_(M\d+)_P(\d+)")
+NAME_RE = re.compile(r"^([A-Z])_(\d+)_(M\d+)(?:_P(\d+))?")   # subject is absent in multi-subject files
 MANIFEST_FIELDS = [
-    "file", "npz", "status", "activity", "activity_id", "day", "device",
-    "subject", "packets", "frames", "subcarriers", "fs_est_hz", "seq_dup_frac",
-    "css_values", "message",
+    "dataset", "har", "file", "npz", "status", "activity", "activity_id", "day",
+    "device", "subject", "packets", "frames", "subcarriers", "fs_est_hz",
+    "seq_dup_frac", "css_values", "message",
 ]
 
 
@@ -79,33 +71,49 @@ def parse_name(stem: str):
         return None
     letter, day, device, subject = m.groups()
     return {
-        "activity": ACTIVITIES[letter],
-        "activity_id": ord(letter) - ord("A"),
+        # only A-T are documented; other letters (e.g. U) are kept but get no class id
+        "activity": ACTIVITIES.get(letter, f"unknown_{letter}"),
+        "activity_id": ord(letter) - ord("A") if letter in ACTIVITIES else -1,
         "day": int(day),
         "device": device,
-        "subject": int(subject),
+        "subject": int(subject) if subject is not None else -1,   # -1: no subject in the name (multi-subject)
     }
 
 
 def non_zero_indices(bw: int) -> np.ndarray:
-    """0-based version of Extract_CSI.m's non_zero ([5:32, 34:61] / [7:128, 132:251])."""
     if bw == 20:
         return np.concatenate([np.arange(4, 32), np.arange(33, 61)])
     if bw == 80:
         return np.concatenate([np.arange(6, 128), np.arange(131, 251)])
-    raise ValueError("bw must be 20 or 80 (Extract_CSI.m only defines these two index sets)")
+    raise ValueError("bw must be 20 or 80")
 
 
 # ---------------------------------------------------------------------------
-# pcap reading (readpcap.m)
+# dataset discovery
+# ---------------------------------------------------------------------------
+
+def find_csi_dirs(root: Path):
+    """All folders named CSI (any case) under root; root itself counts if it is one."""
+    dirs = [p for p in root.rglob("*")
+            if p.is_dir() and p.name.upper() == "CSI"
+            and not any(part.startswith(".") for part in p.relative_to(root).parts)]
+    if root.name.upper() == "CSI":
+        dirs.append(root)
+    return sorted(set(dirs))
+
+
+def dataset_and_har(rel: Path):
+    """Pull 'Dataset-N' and 'HAR-N' out of the relative path (empty string if absent)."""
+    ds = next((p for p in rel.parts if re.fullmatch(r"Dataset-\d+", p, re.I)), "")
+    har = next((p for p in rel.parts if re.fullmatch(r"HAR-\d+", p, re.I)), "")
+    return ds, har
+
+
+# ---------------------------------------------------------------------------
+# pcap reading
 # ---------------------------------------------------------------------------
 
 def scan_pcap(path, frame_len: int, max_packets: int):
-    """
-    Walk the pcap records. Returns (byte buffer, offsets of the frames whose
-    length equals frame_len, their capture times in seconds from the first of
-    them, number of records read, Counter of record lengths).
-    """
     data = Path(path).read_bytes()
     if len(data) < 24:
         raise ValueError("file too short to be a pcap")
@@ -119,21 +127,21 @@ def scan_pcap(path, frame_len: int, max_packets: int):
     else:
         raise ValueError("not a pcap file (bad magic number)")
 
-    ns_per_tick = 1 if magic in (b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d") else 1000   # ns or us pcap
-    rec = struct.Struct(endian + "IIII")   # ts_sec, ts_frac, incl_len, orig_len
+    ns_per_tick = 1 if magic in (b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d") else 1000
+    rec = struct.Struct(endian + "IIII")
     size = len(data)
     pos, n_packets = 24, 0
     offsets, stamps, lengths = [], [], Counter()
     while pos + 16 <= size and n_packets < max_packets:
         ts_sec, ts_frac, incl, orig = rec.unpack_from(data, pos)
         pos += 16
-        if pos + incl > size:              # truncated last record
+        if pos + incl > size:
             break
         n_packets += 1
         lengths[orig] += 1
         if orig == frame_len and incl == frame_len:
             offsets.append(pos)
-            stamps.append(ts_sec * 1_000_000_000 + ts_frac * ns_per_tick)   # exact integer ns
+            stamps.append(ts_sec * 1_000_000_000 + ts_frac * ns_per_tick)
         pos += incl
     if stamps:
         ts = (np.array(stamps, dtype=np.int64) - stamps[0]) * 1e-9
@@ -143,23 +151,11 @@ def scan_pcap(path, frame_len: int, max_packets: int):
 
 
 # ---------------------------------------------------------------------------
-# CSI unpacking (unpack_float.c)
+# CSI unpacking
 # ---------------------------------------------------------------------------
 
 def decode_float(words: np.ndarray, nman: int, nexp: int):
-    """
-    Exact decode of the Broadcom block-floating-point words (default).
-
-    Per 32-bit word (little-endian), nexp exponent bits at the bottom, then an
-    (nman-1)-bit magnitude and a sign bit for each of Q and I:
-        bcm4358   (nman=9,  nexp=5):  exp[0:5]  q[5:13]  q_sign[13]  i[14:22]  i_sign[22]
-        bcm4366c0 (nman=12, nexp=6):  exp[0:6]  q[6:17]  q_sign[17]  i[18:29]  i_sign[29]
-    The exponent is a signed nexp-bit number shared by I and Q. The value is
-        +-magnitude * 2^exponent
-    with no integer shifting, so nothing wraps or depends on the compiler.
-    Magnitudes have at most 11 significant bits, so complex64 stores them exactly.
-    Returns (real, imag) as float64.
-    """
+    """Exact decode of Broadcom block-floating-point words: +-magnitude * 2^exponent."""
     w = words.astype(np.uint32, copy=False)
     iq_mask = (1 << (nman - 1)) - 1
     e_p = 1 << (nexp - 1)
@@ -177,18 +173,7 @@ def decode_float(words: np.ndarray, nman: int, nexp: int):
 
 
 def unpack_float(words: np.ndarray, nman: int, nexp: int):
-    """
-    Vectorised unpack_float_acphy() from nexmon_csi/utils/matlab/unpack_float.c,
-    called the way the MEX wrapper calls it: nbits=10, autoscale=0 (--matlab-compat).
-
-    Same bit layout as decode_float. With autoscale off, maxbit stays at -e_p,
-    so every magnitude is shifted left by exponent + 10 + e_p bits in int32 and
-    the result wraps like the C code.
-
-    For shifts >= 32 the C code is undefined behaviour; x86 masks the count to
-    5 bits and this function does the same. Returns (real, imag, n_ub) where
-    n_ub counts the nonzero values that hit such a shift.
-    """
+    """Vectorised unpack_float_acphy() (nbits=10, autoscale=0); see --matlab-compat."""
     w = words.astype(np.uint32, copy=False)
     iq_mask = (1 << (nman - 1)) - 1
     e_p = 1 << (nexp - 1)
@@ -198,7 +183,7 @@ def unpack_float(words: np.ndarray, nman: int, nexp: int):
     vi = ((w >> (nexp + nman)) & iq_mask).astype(np.int64)
     vq = ((w >> nexp) & iq_mask).astype(np.int64)
     e = (w & ((1 << nexp) - 1)).astype(np.int64)
-    e = np.where(e >= e_p, e - 2 * e_p, e) + (10 + e_p)    # shft = nbits - maxbit = 10 + e_p
+    e = np.where(e >= e_p, e - 2 * e_p, e) + (10 + e_p)
 
     left = e >= 0
     right = (e < 0) & (e >= -nman)
@@ -208,7 +193,7 @@ def unpack_float(words: np.ndarray, nman: int, nexp: int):
 
     def scale(v, negative):
         out = np.where(right, v >> shr, 0)
-        out = np.where(left, v << shl, out).astype(np.int32)   # wrap to int32
+        out = np.where(left, v << shl, out).astype(np.int32)
         return np.where(negative, -out, out)
 
     return scale(vi, (w & sgn_i) != 0), scale(vq, (w & sgn_q) != 0), n_ub
@@ -248,18 +233,29 @@ def decode_frames(buf, offsets, chip: str, bw: int, dtype, matlab_compat: bool =
 # ---------------------------------------------------------------------------
 
 def extract_one(args):
-    pcap_path, in_root, out_root, chip, bw, dtype, max_packets, matlab_compat = args
+    pcap_path, in_root, out_path, chip, bw, dtype, max_packets, matlab_compat, overwrite = args
     pcap_path = Path(pcap_path)
     rel = pcap_path.relative_to(in_root)
-    out_path = Path(out_root) / rel.parent / f"{pcap_path.stem}_csi.npz"
+    out_path = Path(out_path)
+    dataset, har = dataset_and_har(rel)
     row = {k: "" for k in MANIFEST_FIELDS}
-    row.update(file=str(rel), npz=str(out_path), status="failed")
+    row.update(dataset=dataset, har=har, file=str(rel), npz=str(out_path), status="failed")
 
     try:
         labels = parse_name(pcap_path.stem)
+        notes = []
         if labels is None:
-            raise ValueError("filename does not match X_D_YY_ZZ (e.g. D_1_M1_P2)")
-        row.update(labels)
+            labels = {"activity": "", "activity_id": -1, "day": -1, "device": "", "subject": -1}
+            notes.append("filename does not match X_D_YY_ZZ; labels left empty")
+        else:
+            row.update(labels)
+            if labels["activity_id"] < 0:
+                notes.append(f"activity code '{labels['activity'][-1]}' is not in the documented A-T map; "
+                             "activity_id set to -1")
+
+        if out_path.exists() and not overwrite:
+            row.update(status="skipped", message="output exists (use --overwrite)")
+            return row
 
         frame_len = 4 * HEADER_WORDS + 4 * round(bw * 3.2)
         buf, offsets, ts, n_packets, lengths = scan_pcap(pcap_path, frame_len, max_packets)
@@ -279,7 +275,6 @@ def extract_one(args):
 
         css_values = np.unique(css)
         dup_frac = float(np.mean(seq[1:] == seq[:-1])) if n_frames > 1 else 0.0
-        notes = []
         if n_sub != EXPECTED_SUBCARRIERS and bw == 80:
             notes.append(f"{n_sub} subcarriers (expected {EXPECTED_SUBCARRIERS})")
         if len(css_values) > 1:
@@ -308,10 +303,12 @@ def extract_one(args):
             day=np.int16(labels["day"]),
             device=np.array(labels["device"]),
             subject=np.int16(labels["subject"]),
+            dataset=np.array(dataset),
+            har=np.array(har),
         )
         dts = np.diff(ts)
         dts = dts[dts > 0]
-        fs_est = 1.0 / float(np.median(dts)) if len(dts) else 0.0   # frames/s over all streams
+        fs_est = 1.0 / float(np.median(dts)) if len(dts) else 0.0
         row.update(
             status="warning" if notes else "ok",
             frames=n_frames,
@@ -326,55 +323,99 @@ def extract_one(args):
     return row
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--input", default="data/HAR-3/CSI/M1", help="folder searched recursively for .pcap files")
-    ap.add_argument("--output", default="data/HAR-3/CSI_processed/M1", help="folder for the *_csi.npz files")
-    ap.add_argument("--chip", choices=["4339", "4358", "43455c0", "4366c0"], default="4366c0")
-    ap.add_argument("--bw", type=int, choices=[20, 80], default=80, help="bandwidth in MHz")
-    ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--dtype", choices=["complex64", "complex128"], default="complex64",
-                    help="complex64 is lossless here (values have <= 12 significant bits)")
-    ap.add_argument("--max-packets", type=int, default=MAX_PACKETS,
-                    help="max pcap records read per file (Extract_CSI.m uses 1,000,000)")
-    ap.add_argument("--matlab-compat", action="store_true",
-                    help="reproduce the original C unpack_float (32-bit shifts, undefined behaviour "
-                         "for shifts >= 32) instead of the exact decode; only needed to mimic "
-                         "MATLAB output")
-    a = ap.parse_args()
-
-    in_root, out_root = Path(a.input), Path(a.output)
-    pcaps = sorted(in_root.rglob("*.pcap"))
-    if not pcaps:
-        print(f"No .pcap files found in {in_root}")
-        return
-
-    out_root.mkdir(parents=True, exist_ok=True)
-    mode = "MATLAB-compatible shifts" if a.matlab_compat else "exact decode"
-    print(f"Extracting {len(pcaps)} files (chip {a.chip}, {a.bw} MHz, {mode}) with {a.workers} workers...\n")
-
-    tasks = [(str(p), str(in_root), str(out_root), a.chip, a.bw, a.dtype, a.max_packets, a.matlab_compat)
-             for p in pcaps]
-    rows = []
-    with ProcessPoolExecutor(max_workers=a.workers) as ex:
-        futures = [ex.submit(extract_one, t) for t in tasks]
-        for fut in as_completed(futures):
-            row = fut.result()
-            rows.append(row)
-            tag = {"ok": "OK     ", "warning": "WARNING", "failed": "FAILED "}[row["status"]]
-            detail = (f"{row['frames']} x {row['subcarriers']} (~{row['fs_est_hz']} frames/s)"
-                      if row["status"] != "failed" else "")
-            print(f"[{tag}] {row['file']} {detail} {row['message']}".rstrip())
-
-    rows.sort(key=lambda r: r["file"])
-    with open(out_root / "manifest.csv", "w", newline="") as fh:
+def write_manifest(path: Path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS)
         w.writeheader()
         w.writerows(rows)
 
-    counts = {s: sum(r["status"] == s for r in rows) for s in ("ok", "warning", "failed")}
-    print(f"\nDone: {counts['ok']} ok, {counts['warning']} with warnings, {counts['failed']} failed.")
-    print(f"Manifest: {out_root / 'manifest.csv'}")
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--input", default="data",
+                    help="folder containing the HAR-* folders (or Dataset-*/HAR-*), or a single HAR-* folder")
+    ap.add_argument("--output", default=None,
+                    help="optional separate output root (structure below --input is mirrored). "
+                         "Default: write to a CSI_processed folder next to each CSI folder, "
+                         "e.g. data/HAR-3/CSI/M1 -> data/HAR-3/CSI_processed/M1")
+    ap.add_argument("--har", nargs="*", default=None,
+                    help="only process these HAR folders, e.g. --har HAR-3 HAR-7 (default: all)")
+    ap.add_argument("--chip", choices=["4339", "4358", "43455c0", "4366c0"], default="4366c0")
+    ap.add_argument("--bw", type=int, choices=[20, 80], default=80, help="bandwidth in MHz")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--dtype", choices=["complex64", "complex128"], default="complex64")
+    ap.add_argument("--max-packets", type=int, default=MAX_PACKETS)
+    ap.add_argument("--overwrite", action="store_true", help="re-extract files whose .npz already exists")
+    ap.add_argument("--matlab-compat", action="store_true",
+                    help="reproduce the original C unpack_float instead of the exact decode")
+    a = ap.parse_args()
+
+    in_root = Path(a.input)
+    out_root = Path(a.output) if a.output else None
+    if not in_root.is_dir():
+        print(f"Input folder not found: {in_root}")
+        return
+
+    csi_dirs = find_csi_dirs(in_root)
+    if a.har:
+        wanted = {h.lower() for h in a.har}
+        csi_dirs = [d for d in csi_dirs if wanted & {p.lower() for p in d.relative_to(in_root).parts}]
+    if not csi_dirs:
+        print(f"No CSI folders found in {in_root}")
+        return
+
+    def processed_dir(csi_dir: Path) -> Path:
+        """Where the .npz files of one CSI folder go."""
+        if out_root is not None:
+            return out_root / csi_dir.relative_to(in_root)
+        return csi_dir.parent / "CSI_processed"
+
+    jobs = []   # (pcap, out_path)
+    for d in csi_dirs:
+        pd = processed_dir(d)
+        for p in sorted(d.rglob("*.pcap")):
+            jobs.append((p, pd / p.relative_to(d).parent / f"{p.stem}_csi.npz"))
+    print(f"Found {len(csi_dirs)} CSI folders:")
+    for d in csi_dirs:
+        print(f"  {d.relative_to(in_root) if d != in_root else d.name}  ->  {processed_dir(d)}")
+    if not jobs:
+        print("No .pcap files found in those folders")
+        return
+
+    mode = "MATLAB-compatible shifts" if a.matlab_compat else "exact decode"
+    print(f"\nExtracting {len(jobs)} files (chip {a.chip}, {a.bw} MHz, {mode}) with {a.workers} workers...\n")
+
+    tasks = [(str(p), str(in_root), str(o), a.chip, a.bw, a.dtype, a.max_packets,
+              a.matlab_compat, a.overwrite) for p, o in jobs]
+    rows = []
+    tags = {"ok": "OK     ", "warning": "WARNING", "failed": "FAILED ", "skipped": "SKIPPED"}
+    with ProcessPoolExecutor(max_workers=a.workers) as ex:
+        futures = [ex.submit(extract_one, t) for t in tasks]
+        for i, fut in enumerate(as_completed(futures), 1):
+            row = fut.result()
+            rows.append(row)
+            detail = (f"{row['frames']} x {row['subcarriers']} (~{row['fs_est_hz']} frames/s)"
+                      if row["status"] in ("ok", "warning") else "")
+            print(f"[{i}/{len(tasks)}] [{tags[row['status']]}] {row['file']} {detail} {row['message']}".rstrip())
+
+    rows.sort(key=lambda r: r["file"])
+
+    # one manifest per CSI folder, inside its processed folder
+    for d in csi_dirs:
+        rel_d = d.relative_to(in_root)
+        sub = [r for r in rows if Path(r["file"]).is_relative_to(rel_d)] if str(rel_d) != "." else rows
+        if sub:
+            write_manifest(processed_dir(d) / "manifest.csv", sub)
+    # combined manifest only when there is a single output root
+    if out_root is not None:
+        write_manifest(out_root / "manifest.csv", rows)
+
+    counts = {s: sum(r["status"] == s for r in rows) for s in ("ok", "warning", "failed", "skipped")}
+    print(f"\nDone: {counts['ok']} ok, {counts['warning']} with warnings, "
+          f"{counts['failed']} failed, {counts['skipped']} skipped.")
+    print("Manifests: manifest.csv inside each processed folder"
+          + (f" and {out_root / 'manifest.csv'}" if out_root is not None else ""))
 
 
 if __name__ == "__main__":

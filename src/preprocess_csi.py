@@ -1,6 +1,18 @@
 """
-Preprocess extracted CSI (<stem>_csi.npz from extract_csi.py) into labelled,
-fixed-length windows for a CNN, one <stem>_preprocessed.npz per recording.
+Preprocess extracted CSI (<stem>_csi.npz from extract_csi_dataset.py) into labelled,
+fixed-length windows for a CNN, one <stem>_preprocessed.npz per recording, for the
+whole data/HAR-*/ tree in one run.
+
+Layout (default, in place):
+    data/HAR-3/CSI_processed/M1/D_1_M1_P2_csi.npz
+ -> data/HAR-3/CSI_preprocessed/M1/D_1_M1_P2_preprocessed.npz   (+ manifest.csv)
+With --output the structure below --input is mirrored there instead.
+
+Only activity codes A-T are processed. Recordings with any other code (e.g. U) are
+skipped and listed as "skipped" in the manifest. Labels are taken from the file name;
+the labels stored in the _csi.npz are only a fallback. Dataset-2 names have no subject
+(e.g. I_10_M3): their subject is saved as -1 and they cannot be used for
+leave-one-subject-out splitting.
 
 Per recording (and per core/stream, if a file mixes several):
   1. drop frames with almost no energy (narrow-band control frames that leave
@@ -29,7 +41,7 @@ the per-channel mean/std from the TRAINING subjects' windows only, in your
 training code, and apply it to the validation and test subjects.
 load_windows() and loso_folds() below do the loading and the splitting:
 
-    data = load_windows("data/HAR-3/CSI_preprocessed/M1")
+    data = load_windows("data/HAR-3/CSI_preprocessed")
     for fold in loso_folds(data["subject"], n_val=1):
         test = np.isin(data["subject"], fold["test"])
         val = np.isin(data["subject"], fold["val"])
@@ -54,8 +66,17 @@ import numpy as np
 from scipy.ndimage import median_filter
 from scipy.signal import butter, sosfiltfilt
 
-NAME_RE = re.compile(r"^([A-T])_(\d+)_(M\d+)_P(\d+)")
+ACTIVITIES = {
+    "A": "jogging", "B": "clapping", "C": "push forward", "D": "boxing",
+    "E": "writing", "F": "brushing teeth", "G": "rotating", "H": "standing",
+    "I": "eating", "J": "reading a book", "K": "waving", "L": "walking",
+    "M": "browsing phone", "N": "drinking", "O": "hands-up-down",
+    "P": "phone call", "Q": "side bends", "R": "check wrist (watch)",
+    "S": "washing hands", "T": "browsing laptop",
+}
+NAME_RE = re.compile(r"^([A-Z])_(\d+)_(M\d+)(?:_P(\d+))?")   # subject absent in multi-subject files
 OUT_SUFFIX = "_preprocessed.npz"
+IN_DIRNAME, OUT_DIRNAME = "CSI_processed", "CSI_preprocessed"
 
 DEFAULTS = dict(
     target_fs=100.0,        # Hz, rate of the output windows
@@ -73,7 +94,7 @@ DEFAULTS = dict(
 )
 
 MANIFEST_FIELDS = [
-    "file", "out", "status", "subject", "activity", "day", "frames_in",
+    "har", "file", "out", "status", "subject", "activity", "day", "frames_in",
     "frames_dropped", "fs_in_hz", "streams", "segments", "windows", "message",
 ]
 
@@ -236,31 +257,68 @@ def process_stream(csi, t, idx, cfg):
 # per-file worker and batch runner
 # ---------------------------------------------------------------------------
 
+class SkipRecording(Exception):
+    """Recording that is deliberately not processed (e.g. activity code outside A-T)."""
+
+
 def read_labels(d, stem: str) -> dict:
-    if "subject" in d.files:
+    """File name first (authoritative); labels stored in the npz only as a fallback."""
+    m = NAME_RE.match(stem)
+    if m is not None:
+        letter, day, device, subject = m.groups()
+        if letter not in ACTIVITIES:
+            raise SkipRecording(f"activity code '{letter}' is not in the documented A-T map")
+        return dict(subject=int(subject) if subject is not None else -1,
+                    activity_id=ord(letter) - ord("A"), day=int(day),
+                    activity=ACTIVITIES[letter], device=device)
+    if "activity_id" in d.files and int(d["activity_id"]) >= 0:
         return dict(subject=int(d["subject"]), activity_id=int(d["activity_id"]), day=int(d["day"]),
                     activity=str(d["activity"]), device=str(d["device"]))
-    m = NAME_RE.match(stem)
-    if m is None:
-        raise ValueError("no labels in the file and the name does not match X_D_YY_ZZ")
-    letter, day, device, subject = m.groups()
-    return dict(subject=int(subject), activity_id=ord(letter) - ord("A"), day=int(day),
-                activity=letter, device=device)
+    raise ValueError("file name does not match X_D_YY[_ZZ] and the file has no usable labels")
+
+
+def har_of(path: Path) -> str:
+    return next((p for p in path.parts if re.fullmatch(r"HAR-\d+", p, re.I)), "")
+
+
+def out_path_for(path: Path, in_root: Path, out_root, stem: str) -> Path:
+    """In-place: .../CSI_processed/... -> .../CSI_preprocessed/... ; with --output: mirror in_root."""
+    name = f"{stem}{OUT_SUFFIX}"
+    if out_root is not None:
+        return Path(out_root) / path.relative_to(in_root).parent / name
+    parts = list(path.parent.parts)
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] == IN_DIRNAME:
+            parts[i] = OUT_DIRNAME
+            return Path(*parts) / name
+    raise ValueError(f"'{path}' is not inside a {IN_DIRNAME} folder; use --output")
+
+
+def manifest_dir_for(out_path: Path) -> Path:
+    """The CSI_preprocessed folder an output belongs to (or its own folder if there is none)."""
+    for parent in out_path.parents:
+        if parent.name == OUT_DIRNAME:
+            return parent
+    return out_path.parent
 
 
 def process_file(args):
-    path, in_root, out_root, cfg = args
+    path, in_root, out_root, cfg, overwrite = args
     path = Path(path)
     rel = path.relative_to(in_root)
     stem = path.stem[:-4] if path.stem.endswith("_csi") else path.stem
-    out_path = Path(out_root) / rel.parent / f"{stem}{OUT_SUFFIX}"
     row = {k: "" for k in MANIFEST_FIELDS}
-    row.update(file=str(rel), out=str(out_path), status="failed")
+    row.update(har=har_of(path), file=str(rel), status="failed")
 
     try:
+        out_path = out_path_for(path, Path(in_root), out_root, stem)
+        row["out"] = str(out_path)
         d = np.load(path)
-        labels = read_labels(d, stem)
+        labels = read_labels(d, stem)          # may raise SkipRecording
         row.update(subject=labels["subject"], activity=labels["activity"], day=labels["day"])
+        if out_path.exists() and not overwrite:
+            row.update(status="skipped", message="output exists (use --overwrite)")
+            return row
 
         csi = d["csi"]
         n, n_sub = csi.shape
@@ -327,49 +385,67 @@ def process_file(args):
             windows=len(windows),
             message="; ".join(notes),
         )
+    except SkipRecording as e:
+        row.update(status="skipped", message=str(e))
     except Exception as e:
         row["message"] = str(e)
     return row
 
 
-def batch_preprocess(input_dir, output_dir, num_workers=2, **overrides):
+def batch_preprocess(input_dir, output_dir=None, num_workers=4, hars=None, overwrite=False, **overrides):
     cfg = {**DEFAULTS, **overrides}
-    in_root, out_root = Path(input_dir), Path(output_dir)
-    files = sorted(in_root.rglob("*_csi.npz"))
+    in_root = Path(input_dir)
+    out_root = Path(output_dir) if output_dir else None
+    files = sorted(p for p in in_root.rglob("*_csi.npz")
+                   if not any(part.startswith(".") for part in p.relative_to(in_root).parts))
+    if hars:
+        wanted = {h.lower() for h in hars}
+        files = [p for p in files if wanted & {x.lower() for x in p.relative_to(in_root).parts}]
     if not files:
         print(f"No *_csi.npz files found in {in_root}")
         return []
-    out_root.mkdir(parents=True, exist_ok=True)
     print(f"Preprocessing {len(files)} recordings -> windows of {cfg['window_sec']:g} s at "
           f"{cfg['target_fs']:g} Hz ({num_workers} workers)\n")
 
-    rows = []
-    tasks = [(str(p), str(in_root), str(out_root), cfg) for p in files]
+    rows, tags = [], {"ok": "OK     ", "warning": "WARNING", "failed": "FAILED ", "skipped": "SKIPPED"}
+    tasks = [(str(p), str(in_root), out_root, cfg, overwrite) for p in files]
     with ProcessPoolExecutor(max_workers=num_workers) as ex:
         futures = [ex.submit(process_file, t) for t in tasks]
-        for fut in as_completed(futures):
+        for i, fut in enumerate(as_completed(futures), 1):
             row = fut.result()
             rows.append(row)
-            tag = {"ok": "OK     ", "warning": "WARNING", "failed": "FAILED "}[row["status"]]
             detail = (f"{row['windows']} windows, input ~{row['fs_in_hz']} Hz, "
-                      f"{row['frames_dropped']} frames dropped") if row["status"] != "failed" else ""
-            print(f"[{tag}] {row['file']} {detail} {row['message']}".rstrip())
+                      f"{row['frames_dropped']} frames dropped") if row["status"] in ("ok", "warning") else ""
+            print(f"[{i}/{len(tasks)}] [{tags[row['status']]}] {row['file']} {detail} {row['message']}".rstrip())
 
     rows.sort(key=lambda r: r["file"])
-    with open(out_root / "manifest.csv", "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS)
-        w.writeheader()
-        w.writerows(rows)
+    by_dir = {}
+    for r in rows:
+        if r["out"]:
+            by_dir.setdefault(manifest_dir_for(Path(r["out"])), []).append(r)
+    for d, rs in by_dir.items():
+        d.mkdir(parents=True, exist_ok=True)
+        with open(d / "manifest.csv", "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS)
+            w.writeheader()
+            w.writerows(rs)
+    if out_root is not None:
+        out_root.mkdir(parents=True, exist_ok=True)
+        with open(out_root / "manifest.csv", "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS)
+            w.writeheader()
+            w.writerows(rows)
 
-    counts = {s: sum(r["status"] == s for r in rows) for s in ("ok", "warning", "failed")}
-    print(f"\nDone: {counts['ok']} ok, {counts['warning']} with warnings, {counts['failed']} failed.")
+    counts = {s: sum(r["status"] == s for r in rows) for s in ("ok", "warning", "failed", "skipped")}
+    print(f"\nDone: {counts['ok']} ok, {counts['warning']} with warnings, "
+          f"{counts['failed']} failed, {counts['skipped']} skipped.")
     per_subject = {}
     for r in rows:
-        if r["status"] != "failed":
+        if r["status"] in ("ok", "warning") and str(r["subject"]) not in ("", "-1"):
             per_subject[int(r["subject"])] = per_subject.get(int(r["subject"]), 0) + int(r["windows"])
     if per_subject:
         print("Windows per subject: " + ", ".join(f"P{s}: {n}" for s, n in sorted(per_subject.items())))
-    print(f"Manifest: {out_root / 'manifest.csv'}")
+    print("Manifests: manifest.csv inside each " + OUT_DIRNAME + " folder")
     return rows
 
 
@@ -437,9 +513,14 @@ def loso_folds(subjects, n_val=1):
 def main():
     D = DEFAULTS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--input", default="data/HAR-3/CSI_processed/M1", help="folder with *_csi.npz (from extract_csi.py)")
-    ap.add_argument("--output", default="data/HAR-3/CSI_preprocessed/M1", help="folder for *_preprocessed.npz")
-    ap.add_argument("--workers", type=int, default=2, help="each worker holds a whole recording in memory")
+    ap.add_argument("--input", default="data", help="folder searched recursively for *_csi.npz (e.g. data)")
+    ap.add_argument("--output", default=None,
+                    help="optional output root (structure below --input is mirrored). Default: write to "
+                         "CSI_preprocessed next to each CSI_processed folder")
+    ap.add_argument("--har", nargs="*", default=None, help="only these folders, e.g. --har HAR-3 HAR-7")
+    ap.add_argument("--overwrite", action="store_true", help="redo recordings whose output already exists")
+    ap.add_argument("--workers", type=int, default=4,
+                    help="each worker holds a whole recording in memory (~8 GB peak for 1M frames)")
     ap.add_argument("--target-fs", type=float, default=D["target_fs"], help="Hz of the output windows")
     ap.add_argument("--fs", type=float, default=D["assumed_fs"], dest="assumed_fs",
                     help="Hz to assume for files without timestamps")
@@ -458,7 +539,7 @@ def main():
     a = ap.parse_args()
 
     batch_preprocess(
-        a.input, a.output, num_workers=a.workers,
+        a.input, a.output, num_workers=a.workers, hars=a.har, overwrite=a.overwrite,
         target_fs=a.target_fs, assumed_fs=a.assumed_fs, cutoff=a.cutoff,
         window_sec=a.window_sec, stride_sec=a.stride_sec, hampel_window=a.hampel_window,
         hampel_sigma=a.hampel_sigma, min_energy_ratio=a.min_energy_ratio, gap_sec=a.gap_sec,
