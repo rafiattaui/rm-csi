@@ -2,15 +2,16 @@ import os
 import time
 import torch
 from torch.utils.data import DataLoader
-from load_dataset import CSIDatasetFast 
+from load_dataset import CSIDatasetFast
+
 
 def test_csi_dataloader(preprocessed_dir: str):
     print("=" * 60)
     print("1. INITIALIZING DATASETS (Leave-One-Subject-Out)")
     print("=" * 60)
-    
-    train_ds = CSIDatasetFast(preprocessed_dir, target_subjects=['P1', 'P2'])
-    test_ds  = CSIDatasetFast(preprocessed_dir, target_subjects=['P3'])
+
+    train_ds = CSIDatasetFast(preprocessed_dir, target_subjects=["P1", "P2"])
+    test_ds = CSIDatasetFast(preprocessed_dir, target_subjects=["P3"])
 
     print(f"✓ Train Dataset loaded: {len(train_ds)} total window samples")
     print(f"✓ Test Dataset loaded:  {len(test_ds)} total window samples")
@@ -18,15 +19,13 @@ def test_csi_dataloader(preprocessed_dir: str):
     if len(train_ds) == 0:
         raise ValueError("Train dataset is empty! Check preprocessed directory path.")
 
-    # -----------------------------------------------------------------
     # 2. SINGLE ITEM TEST (__getitem__)
-    # -----------------------------------------------------------------
     print("\n" + "=" * 60)
     print("2. SINGLE SAMPLE INTEGRITY CHECK")
     print("=" * 60)
-    
+
     sample_x, sample_y = train_ds[0]
-    
+
     print(f"✓ Feature Tensor Shape: {sample_x.shape}  (Expected: [2, 500, 242])")
     print(f"✓ Label Value:          {sample_y.item()} (Activity Class Integer)")
     print(f"✓ Feature Data Type:    {sample_x.dtype} (Expected: torch.float32)")
@@ -38,25 +37,19 @@ def test_csi_dataloader(preprocessed_dir: str):
     assert not torch.isinf(sample_x).any(), "ERROR: Tensor contains Inf values!"
     print("✓ All single-sample assertions PASSED!")
 
-    # -----------------------------------------------------------------
     # 3. DATALOADER BENCHMARK & BATCHING TEST
-    # -----------------------------------------------------------------
     print("\n" + "=" * 60)
     print("3. DATALOADER BENCHMARK & BATCHING TEST")
     print("=" * 60)
-    
+
     BATCH_SIZE = 32
-    
-    # Use num_workers=0 on Windows for in-memory datasets to avoid Win32 IPC pickle pipe limits
-    num_workers = 0 if os.name == 'nt' else 2
+
+    # num_workers=0 on Windows
+    num_workers = 0 if os.name == "nt" else 2
     use_pin_memory = torch.cuda.is_available()
 
     train_loader = DataLoader(
-        train_ds, 
-        batch_size=BATCH_SIZE, 
-        shuffle=True, 
-        num_workers=num_workers, 
-        pin_memory=use_pin_memory
+        train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=num_workers, pin_memory=use_pin_memory
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -88,6 +81,7 @@ def test_csi_dataloader(preprocessed_dir: str):
     print("=" * 60)
     print("✓ ALL TESTS PASSED SUCCESSFULLY! Ready for PyTorch model training.")
     print("=" * 60)
+
 
 if __name__ == "__main__":
     PREPROCESSED_DIRECTORY = "data/HAR-3/CSI_preprocessed/M1"

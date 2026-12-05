@@ -13,3 +13,5 @@ CSI-Extraction/*
 *.pt
 logs/
 checkpoints/
+
+.ruff_cache

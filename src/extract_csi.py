@@ -1,34 +1,9 @@
+"""Extract complex CSI from Nexmon pcap files (Python port of Extract_CSI.m).
+
+uv run python src/extract_csi.py
+data/HAR-*/CSI/**/*.pcap -> data/HAR-*/CSI_processed/**/<stem>_csi.npz (+ manifest.csv)
 """
-Python port of Extract_CSI.m: Nexmon CSI pcap -> complex CSI matrix, run over the whole
-CSI-BFI-HAR-Dataset layout.
 
-Input layout (only the CSI/ folders are read, BFI/ is ignored):
-    <root>/Dataset-1/HAR-1/CSI/**/*.pcap ... <root>/Dataset-2/HAR-12/CSI/**/*.pcap
-
-Output layout (mirrors the input, one <stem>_csi.npz per pcap):
-    <out>/Dataset-1/HAR-1/CSI/**/<stem>_csi.npz
-    <out>/Dataset-1/HAR-1/CSI/manifest.csv      (one per CSI folder)
-    <out>/manifest.csv                          (all files)
-
-The decoding is unchanged from the single-folder version (see notes below).
-
-Decoding notes
-  * pcap records are read whole. Frames whose length is not 60 + 4*NFFT bytes
-    (1084 for 80 MHz) are skipped, like the orig_len check in Extract_CSI.m.
-  * header word = frame bytes 52..55, little-endian: seq_num = low 16 bits,
-    core_num = top byte, css = raw 16-bit core/spatial-stream field.
-  * bcm4339 / bcm43455c0: interleaved int16 real/imag.
-  * bcm4358 / bcm4366c0: block floating point, decoded exactly by default
-    (value = +-mantissa * 2^exponent); --matlab-compat reproduces the C unpack_float.
-  * subcarriers kept: 20 MHz -> 56, 80 MHz -> 242.
-
-File names X_D_YY_ZZ (e.g. D_1_M1_P2) give the labels. Names that do not match
-(e.g. multi-subject recordings in Dataset-2) are still converted: the label keys are
-saved empty / -1 and the manifest gets a warning, instead of the file failing.
-
-Keys saved: csi (N, n_sub) complex, ts, seq_num, core_num, css, activity,
-activity_id, day, device, subject, plus dataset and har (folder names).
-"""
 import argparse
 import csv
 import re
@@ -50,18 +25,46 @@ EXPECTED_SUBCARRIERS = 242
 DUP_WARN_FRACTION = 0.05
 
 ACTIVITIES = {
-    "A": "jogging", "B": "clapping", "C": "push forward", "D": "boxing",
-    "E": "writing", "F": "brushing teeth", "G": "rotating", "H": "standing",
-    "I": "eating", "J": "reading a book", "K": "waving", "L": "walking",
-    "M": "browsing phone", "N": "drinking", "O": "hands-up-down",
-    "P": "phone call", "Q": "side bends", "R": "check wrist (watch)",
-    "S": "washing hands", "T": "browsing laptop",
+    "A": "jogging",
+    "B": "clapping",
+    "C": "push forward",
+    "D": "boxing",
+    "E": "writing",
+    "F": "brushing teeth",
+    "G": "rotating",
+    "H": "standing",
+    "I": "eating",
+    "J": "reading a book",
+    "K": "waving",
+    "L": "walking",
+    "M": "browsing phone",
+    "N": "drinking",
+    "O": "hands-up-down",
+    "P": "phone call",
+    "Q": "side bends",
+    "R": "check wrist (watch)",
+    "S": "washing hands",
+    "T": "browsing laptop",
 }
-NAME_RE = re.compile(r"^([A-Z])_(\d+)_(M\d+)(?:_P(\d+))?")   # subject is absent in multi-subject files
+NAME_RE = re.compile(r"^([A-Z])_(\d+)_(M\d+)(?:_P(\d+))?")  # subject is absent in multi-subject files
 MANIFEST_FIELDS = [
-    "dataset", "har", "file", "npz", "status", "activity", "activity_id", "day",
-    "device", "subject", "packets", "frames", "subcarriers", "fs_est_hz",
-    "seq_dup_frac", "css_values", "message",
+    "dataset",
+    "har",
+    "file",
+    "npz",
+    "status",
+    "activity",
+    "activity_id",
+    "day",
+    "device",
+    "subject",
+    "packets",
+    "frames",
+    "subcarriers",
+    "fs_est_hz",
+    "seq_dup_frac",
+    "css_values",
+    "message",
 ]
 
 
@@ -71,12 +74,12 @@ def parse_name(stem: str):
         return None
     letter, day, device, subject = m.groups()
     return {
-        # only A-T are documented; other letters (e.g. U) are kept but get no class id
+        # only A-T get a class id
         "activity": ACTIVITIES.get(letter, f"unknown_{letter}"),
         "activity_id": ord(letter) - ord("A") if letter in ACTIVITIES else -1,
         "day": int(day),
         "device": device,
-        "subject": int(subject) if subject is not None else -1,   # -1: no subject in the name (multi-subject)
+        "subject": int(subject) if subject is not None else -1,  # -1: no subject in the name (multi-subject)
     }
 
 
@@ -88,15 +91,18 @@ def non_zero_indices(bw: int) -> np.ndarray:
     raise ValueError("bw must be 20 or 80")
 
 
-# ---------------------------------------------------------------------------
 # dataset discovery
-# ---------------------------------------------------------------------------
+
 
 def find_csi_dirs(root: Path):
     """All folders named CSI (any case) under root; root itself counts if it is one."""
-    dirs = [p for p in root.rglob("*")
-            if p.is_dir() and p.name.upper() == "CSI"
-            and not any(part.startswith(".") for part in p.relative_to(root).parts)]
+    dirs = [
+        p
+        for p in root.rglob("*")
+        if p.is_dir()
+        and p.name.upper() == "CSI"
+        and not any(part.startswith(".") for part in p.relative_to(root).parts)
+    ]
     if root.name.upper() == "CSI":
         dirs.append(root)
     return sorted(set(dirs))
@@ -109,9 +115,8 @@ def dataset_and_har(rel: Path):
     return ds, har
 
 
-# ---------------------------------------------------------------------------
 # pcap reading
-# ---------------------------------------------------------------------------
+
 
 def scan_pcap(path, frame_len: int, max_packets: int):
     data = Path(path).read_bytes()
@@ -150,9 +155,8 @@ def scan_pcap(path, frame_len: int, max_packets: int):
     return np.frombuffer(data, dtype=np.uint8), np.array(offsets, dtype=np.int64), ts, n_packets, lengths
 
 
-# ---------------------------------------------------------------------------
 # CSI unpacking
-# ---------------------------------------------------------------------------
+
 
 def decode_float(words: np.ndarray, nman: int, nexp: int):
     """Exact decode of Broadcom block-floating-point words: +-magnitude * 2^exponent."""
@@ -210,8 +214,8 @@ def decode_frames(buf, offsets, chip: str, bw: int, dtype, matlab_compat: bool =
     hdr = np.empty(n, dtype=np.uint32)
     n_ub = 0
     for s in range(0, n, CHUNK):
-        o = offsets[s:s + CHUNK, None]
-        hdr[s:s + CHUNK] = np.ascontiguousarray(buf[o + hdr_idx]).view("<u4")[:, 0]
+        o = offsets[s : s + CHUNK, None]
+        hdr[s : s + CHUNK] = np.ascontiguousarray(buf[o + hdr_idx]).view("<u4")[:, 0]
         body = np.ascontiguousarray(buf[o + csi_idx])
         if chip in INT16_CHIPS:
             iq = body.view("<i2").reshape(len(body), nfft, 2)
@@ -224,13 +228,12 @@ def decode_frames(buf, offsets, chip: str, bw: int, dtype, matlab_compat: bool =
             else:
                 re, im = decode_float(body.view("<u4"), nman, nexp)
         full = re.astype(np.float64) + 1j * im.astype(np.float64)
-        csi[s:s + CHUNK] = full[:, keep]
+        csi[s : s + CHUNK] = full[:, keep]
     return csi, hdr, n_ub
 
 
-# ---------------------------------------------------------------------------
 # batch pipeline
-# ---------------------------------------------------------------------------
+
 
 def extract_one(args):
     pcap_path, in_root, out_path, chip, bw, dtype, max_packets, matlab_compat, overwrite = args
@@ -250,8 +253,10 @@ def extract_one(args):
         else:
             row.update(labels)
             if labels["activity_id"] < 0:
-                notes.append(f"activity code '{labels['activity'][-1]}' is not in the documented A-T map; "
-                             "activity_id set to -1")
+                notes.append(
+                    f"activity code '{labels['activity'][-1]}' is not in the documented A-T map; "
+                    "activity_id set to -1"
+                )
 
         if out_path.exists() and not overwrite:
             row.update(status="skipped", message="output exists (use --overwrite)")
@@ -333,22 +338,35 @@ def write_manifest(path: Path, rows):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--input", default="data",
-                    help="folder containing the HAR-* folders (or Dataset-*/HAR-*), or a single HAR-* folder")
-    ap.add_argument("--output", default=None,
-                    help="optional separate output root (structure below --input is mirrored). "
-                         "Default: write to a CSI_processed folder next to each CSI folder, "
-                         "e.g. data/HAR-3/CSI/M1 -> data/HAR-3/CSI_processed/M1")
-    ap.add_argument("--har", nargs="*", default=None,
-                    help="only process these HAR folders, e.g. --har HAR-3 HAR-7 (default: all)")
+    ap.add_argument(
+        "--input",
+        default="data",
+        help="folder containing the HAR-* folders (or Dataset-*/HAR-*), or a single HAR-* folder",
+    )
+    ap.add_argument(
+        "--output",
+        default=None,
+        help="optional separate output root (structure below --input is mirrored). "
+        "Default: write to a CSI_processed folder next to each CSI folder, "
+        "e.g. data/HAR-3/CSI/M1 -> data/HAR-3/CSI_processed/M1",
+    )
+    ap.add_argument(
+        "--har",
+        nargs="*",
+        default=None,
+        help="only process these HAR folders, e.g. --har HAR-3 HAR-7 (default: all)",
+    )
     ap.add_argument("--chip", choices=["4339", "4358", "43455c0", "4366c0"], default="4366c0")
     ap.add_argument("--bw", type=int, choices=[20, 80], default=80, help="bandwidth in MHz")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--dtype", choices=["complex64", "complex128"], default="complex64")
     ap.add_argument("--max-packets", type=int, default=MAX_PACKETS)
     ap.add_argument("--overwrite", action="store_true", help="re-extract files whose .npz already exists")
-    ap.add_argument("--matlab-compat", action="store_true",
-                    help="reproduce the original C unpack_float instead of the exact decode")
+    ap.add_argument(
+        "--matlab-compat",
+        action="store_true",
+        help="reproduce the original C unpack_float instead of the exact decode",
+    )
     a = ap.parse_args()
 
     in_root = Path(a.input)
@@ -371,7 +389,7 @@ def main():
             return out_root / csi_dir.relative_to(in_root)
         return csi_dir.parent / "CSI_processed"
 
-    jobs = []   # (pcap, out_path)
+    jobs = []  # (pcap, out_path)
     for d in csi_dirs:
         pd = processed_dir(d)
         for p in sorted(d.rglob("*.pcap")):
@@ -386,8 +404,10 @@ def main():
     mode = "MATLAB-compatible shifts" if a.matlab_compat else "exact decode"
     print(f"\nExtracting {len(jobs)} files (chip {a.chip}, {a.bw} MHz, {mode}) with {a.workers} workers...\n")
 
-    tasks = [(str(p), str(in_root), str(o), a.chip, a.bw, a.dtype, a.max_packets,
-              a.matlab_compat, a.overwrite) for p, o in jobs]
+    tasks = [
+        (str(p), str(in_root), str(o), a.chip, a.bw, a.dtype, a.max_packets, a.matlab_compat, a.overwrite)
+        for p, o in jobs
+    ]
     rows = []
     tags = {"ok": "OK     ", "warning": "WARNING", "failed": "FAILED ", "skipped": "SKIPPED"}
     with ProcessPoolExecutor(max_workers=a.workers) as ex:
@@ -395,9 +415,14 @@ def main():
         for i, fut in enumerate(as_completed(futures), 1):
             row = fut.result()
             rows.append(row)
-            detail = (f"{row['frames']} x {row['subcarriers']} (~{row['fs_est_hz']} frames/s)"
-                      if row["status"] in ("ok", "warning") else "")
-            print(f"[{i}/{len(tasks)}] [{tags[row['status']]}] {row['file']} {detail} {row['message']}".rstrip())
+            detail = (
+                f"{row['frames']} x {row['subcarriers']} (~{row['fs_est_hz']} frames/s)"
+                if row["status"] in ("ok", "warning")
+                else ""
+            )
+            print(
+                f"[{i}/{len(tasks)}] [{tags[row['status']]}] {row['file']} {detail} {row['message']}".rstrip()
+            )
 
     rows.sort(key=lambda r: r["file"])
 
@@ -412,10 +437,14 @@ def main():
         write_manifest(out_root / "manifest.csv", rows)
 
     counts = {s: sum(r["status"] == s for r in rows) for s in ("ok", "warning", "failed", "skipped")}
-    print(f"\nDone: {counts['ok']} ok, {counts['warning']} with warnings, "
-          f"{counts['failed']} failed, {counts['skipped']} skipped.")
-    print("Manifests: manifest.csv inside each processed folder"
-          + (f" and {out_root / 'manifest.csv'}" if out_root is not None else ""))
+    print(
+        f"\nDone: {counts['ok']} ok, {counts['warning']} with warnings, "
+        f"{counts['failed']} failed, {counts['skipped']} skipped."
+    )
+    print(
+        "Manifests: manifest.csv inside each processed folder"
+        + (f" and {out_root / 'manifest.csv'}" if out_root is not None else "")
+    )
 
 
 if __name__ == "__main__":

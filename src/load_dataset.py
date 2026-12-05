@@ -1,9 +1,5 @@
-"""PyTorch Dataset for preprocessed CSI HAR windows.
+"""PyTorch Dataset for preprocessed CSI windows (*_preprocessed.npz, shape (N, 2, T, F))."""
 
-Expected files: <activity>_<day>_<device>_P<subject>_preprocessed.npz
-produced by preprocess_csi.py. Each file contains windows with shape
-(N, 2, T, F), where channel 0 is amplitude and channel 1 is phase.
-"""
 from collections import OrderedDict
 from pathlib import Path
 
@@ -13,24 +9,7 @@ from torch.utils.data import Dataset
 
 
 class CSIDataset(Dataset):
-    """Load preprocessed CSI windows for one or more devices.
-
-    Args:
-        root: Directory containing *_preprocessed.npz files (searched recursively).
-        device: Device ID to include, e.g. "M1". Use None to include all devices.
-        activities: Optional iterable of activity IDs (0=A, ..., 19=T).
-        subjects: Optional iterable of subject IDs, as integers (P2 -> 2).
-        days: Optional iterable of day IDs (1..6).
-        return_metadata: If True, return (x, y, metadata); otherwise return (x, y).
-        cache_size: Number of recordings' window arrays to keep in memory per Dataset
-            instance. Increase for speed if RAM permits; set to 0 to disable caching.
-        transform: Optional callable applied to each input tensor x.
-
-    Returns:
-        x: float32 tensor with shape (2, T, F).
-        y: scalar long tensor with activity_id in [0, 19].
-        metadata (optional): dict with subject, day, stream, t_start, device, and path.
-    """
+    """Preprocessed CSI windows, optionally filtered by device, activity, subject and day."""
 
     def __init__(
         self,
@@ -61,8 +40,7 @@ class CSIDataset(Dataset):
         total = 0
         paths = sorted(self.root.rglob("*_preprocessed.npz"))
         for path in paths:
-            # Metadata is stored in each NPZ by preprocess_csi.py. Filename parsing
-            # is a fallback for files missing those fields.
+            # Filename parsing is a fallback for missing metadata.
             with np.load(path, allow_pickle=False) as data:
                 stem = path.name.removesuffix("_preprocessed.npz")
                 parts = stem.split("_")
@@ -94,16 +72,18 @@ class CSIDataset(Dataset):
                 n_windows = len(data["windows"])
                 if n_windows == 0:
                     continue
-                self.records.append({
-                    "path": path,
-                    "n_windows": n_windows,
-                    "activity_id": activity_id,
-                    "subject": subject,
-                    "day": day,
-                    "device": file_device,
-                    "has_stream": "stream" in data.files,
-                    "has_t_start": "t_start" in data.files,
-                })
+                self.records.append(
+                    {
+                        "path": path,
+                        "n_windows": n_windows,
+                        "activity_id": activity_id,
+                        "subject": subject,
+                        "day": day,
+                        "device": file_device,
+                        "has_stream": "stream" in data.files,
+                        "has_t_start": "t_start" in data.files,
+                    }
+                )
                 total += n_windows
                 self.cumulative_sizes.append(total)
 

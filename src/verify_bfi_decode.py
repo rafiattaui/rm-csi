@@ -1,20 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""
-Check src/bfi_decode.py against Wi-BFI (third_party/Wi-BFI), two ways:
+"""Check bfi_decode.py against Wi-BFI's published outputs and its own functions.
 
-1. Wi-BFI's published outputs. The Wi-BFI repository ships sample traces with the
-   angles (bfa/*.npy) and V-matrices (vmatrix/*.npy) its main.py produced. We decode the
-   same traces and require identical angles, and V identical to what Wi-BFI's vmatrices()
-   computes from those angles. The published V files are only compared for information:
-   for the 802.11ax 4x2 samples they do not match Wi-BFI's current vmatrices() run on its
-   own published angles (they come from an older version of that code). Needs a clone:
-       git clone https://github.com/kfoysalhaque/Wi-BFI /path/to/Wi-BFI
-       uv run python src/verify_bfi_decode.py --wibfi /path/to/Wi-BFI
-
-2. Wi-BFI's own functions on our data. For a few frames of every receiver in data/,
-   the angles are rebuilt with the vendored bfi_angles() (string-based bit parsing, as in
-   main.py) and the V-matrices with the vendored vmatrices(), then compared with ours.
+git clone https://github.com/kfoysalhaque/Wi-BFI /path/to/Wi-BFI
+uv run python src/verify_bfi_decode.py --wibfi /path/to/Wi-BFI
 """
+
 import argparse
 import sys
 from pathlib import Path
@@ -26,18 +16,32 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "third_party" / "Wi-BFI" / "reference"))
 
-import bfi_decode as bd                                   # noqa: E402
-from bfi_angles import bfi_angles as ref_bfi_angles       # noqa: E402  (vendored, unmodified)
-from utils import hex2dec                                 # noqa: E402
-from vmatrices import vmatrices as ref_vmatrices          # noqa: E402
+import bfi_decode as bd  # noqa: E402
+from bfi_angles import bfi_angles as ref_bfi_angles  # noqa: E402  (vendored, unmodified)
+from utils import hex2dec  # noqa: E402
+from vmatrices import vmatrices as ref_vmatrices  # noqa: E402
 
-# trace, beamformee MAC (None = most frequent sender), angles file, V file. The 11ac SU 40 MHz
-# trace holds feedback from three beamformees; Wi-BFI's outputs are for b0:b9:8a:63:55:9c.
+# trace, beamformee MAC (None = most frequent sender), angles file, V file.
 SAMPLES = [
-    ("traces/11ac_MU_3x1_80.pcapng", "b0:b9:8a:63:55:9c", "bfa/bfa_ac_mu_3x1_80.npy", "vmatrix/V_ac_mu_3x1_80.npy"),
-    ("traces/11ac_SU_3x1_40.pcapng", "b0:b9:8a:63:55:9c", "bfa/bfa_ac_su_3x1_40.npy", "vmatrix/V_ac_su_3x1_40.npy"),
+    (
+        "traces/11ac_MU_3x1_80.pcapng",
+        "b0:b9:8a:63:55:9c",
+        "bfa/bfa_ac_mu_3x1_80.npy",
+        "vmatrix/V_ac_mu_3x1_80.npy",
+    ),
+    (
+        "traces/11ac_SU_3x1_40.pcapng",
+        "b0:b9:8a:63:55:9c",
+        "bfa/bfa_ac_su_3x1_40.npy",
+        "vmatrix/V_ac_su_3x1_40.npy",
+    ),
     ("traces/11ax_SU_4x2_80.pcapng", None, "bfa/bfa_ax_su_4x2_80.npy", "vmatrix/V_ax_su_4x2_80.npy"),
-    ("traces/11ax_SU_4x2_160.pcapng", "20:c1:9b:fe:4f:ed", "bfa/bfa_ax_su_4x2_160.npy", "vmatrix/V_ax_su_4x2_160.npy"),
+    (
+        "traces/11ax_SU_4x2_160.pcapng",
+        "20:c1:9b:fe:4f:ed",
+        "bfa/bfa_ax_su_4x2_160.npy",
+        "vmatrix/V_ax_su_4x2_160.npy",
+    ),
 ]
 
 
@@ -55,25 +59,28 @@ def check_published(wibfi: Path) -> bool:
         same_a = a.shape == ref_a.shape and np.array_equal(a, ref_a)
         v = bd.angles_to_v(d["angles"][:n], d["nr"], d["nc"], d["phi_bits"], d["psi_bits"], np.complex128)
         config, n_sub = f"{d['nr']}x{d['nc']}", ref_a.shape[1]
-        ref_v = np.stack([ref_vmatrices(x, d["phi_bits"], d["psi_bits"], n_sub, d["nr"], d["nc"], config)
-                          for x in ref_a])
+        ref_v = np.stack(
+            [ref_vmatrices(x, d["phi_bits"], d["psi_bits"], n_sub, d["nr"], d["nc"], config) for x in ref_a]
+        )
         err_ref = float(np.abs(v - ref_v).max())
         err_pub = float(np.abs(v - pub_v).max()) if v.shape == pub_v.shape else float("nan")
         good = same_a and err_ref < 1e-9
         ok &= good
-        print(f"  [{'OK' if good else 'FAIL'}] {trace}: {d['standard']} {d['feedback']} {config} "
-              f"{d['bw']} MHz, {n} frames{' (capture truncated)' if d['truncated'] else ''} | "
-              f"angles {a.shape} identical={same_a} | V vs vmatrices() {err_ref:.1e} "
-              f"| vs published V file {err_pub:.1e}")
+        print(
+            f"  [{'OK' if good else 'FAIL'}] {trace}: {d['standard']} {d['feedback']} {config} "
+            f"{d['bw']} MHz, {n} frames{' (capture truncated)' if d['truncated'] else ''} | "
+            f"angles {a.shape} identical={same_a} | V vs vmatrices() {err_ref:.1e} "
+            f"| vs published V file {err_pub:.1e}"
+        )
     return ok
 
 
 def wibfi_angles_from_frame(fr: bytes, start: int, n_sub: int, order_bits):
     """Wi-BFI main.py's parsing: hex -> per-byte reversed bit strings -> chunks -> bfi_angles()."""
-    hexs = bytes(fr[start:-4]).hex()                      # main.py drops the 4-byte FCS
+    hexs = bytes(fr[start:-4]).hex()  # main.py drops the 4-byte FCS
     bits = "".join(format(hex2dec(h), "08b")[::-1] for h in wrap(hexs, 2))
     tot = sum(order_bits)
-    chunks = np.array(wrap(bits[:tot * n_sub], tot))
+    chunks = np.array(wrap(bits[: tot * n_sub], tot))
     return ref_bfi_angles(chunks, True, n_sub, order_bits)
 
 
@@ -99,13 +106,17 @@ def check_dataset(data: Path, per_file: int = 5) -> bool:
         for k, fr in enumerate(frames):
             ref_a = wibfi_angles_from_frame(fr, start, n_sub, order_bits)
             ref_v = ref_vmatrices(ref_a, d["phi_bits"], d["psi_bits"], n_sub, d["nr"], d["nc"], config)
-            ours_v = bd.angles_to_v(d["angles"][k], d["nr"], d["nc"], d["phi_bits"], d["psi_bits"], np.complex128)
+            ours_v = bd.angles_to_v(
+                d["angles"][k], d["nr"], d["nc"], d["phi_bits"], d["psi_bits"], np.complex128
+            )
             worst_a = max(worst_a, int(np.abs(ref_a - d["angles"][k].astype(int)).max()))
             worst_v = max(worst_v, float(np.abs(ref_v - ours_v).max()))
         good = worst_a == 0 and worst_v < 1e-9
         ok &= good
-        print(f"  [{'OK' if good else 'FAIL'}] {f.relative_to(data)}: {config} {d['bw']} MHz {d['feedback']}, "
-              f"{len(frames)} frames | max angle diff {worst_a} | max V diff {worst_v:.1e}")
+        print(
+            f"  [{'OK' if good else 'FAIL'}] {f.relative_to(data)}: {config} {d['bw']} MHz {d['feedback']}, "
+            f"{len(frames)} frames | max angle diff {worst_a} | max V diff {worst_v:.1e}"
+        )
     return ok
 
 
